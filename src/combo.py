@@ -1,54 +1,75 @@
 from src.model import predict
+from src.backtest import implied_probabilities
 
 SEUIL_SAFE   = 0.60  # combiné prudent
 SEUIL_RISQUE = 0.50  # combiné risqué
+EDGE_MIN     = 0.05  # n'inclut un match que si le modèle a au moins 5pts d'edge vs le marché
 
 def build_combo(matches: list) -> dict:
     """
-    matches = liste de dicts :
+    matches = liste de dicts (features au format src/features.py) :
     [
         {
-            "home": "Arsenal",
-            "away": "Chelsea",
-            "features": { ... },
+            "home": "Burnley",
+            "away": "Sheffield United",
+            "features": { ... },   # dict avec les clés de FEATURE_COLS (src/model.py)
             "cote_home": 1.85,
             "cote_nul":  3.40,
             "cote_away": 4.20
         },
         ...
     ]
+
+    IMPORTANT : cette fonction sert à GÉNÉRER des combinés à partir de
+    prédictions, pas à prouver qu'elles sont rentables. La seule preuve de
+    rentabilité valable est le backtest (src/backtest.py) sur données
+    historiques avant de miser de l'argent réel.
     """
     resultats = []
 
     for match in matches:
         probas = predict(match["features"])
+        implied = implied_probabilities(match["cote_home"], match["cote_nul"], match["cote_away"])
+        # implied = [home, draw, away] dans cet ordre (voir backtest.py)
+        edges = {
+            "domicile":  probas["domicile"] - implied[0],
+            "nul":       probas["nul"] - implied[1],
+            "exterieur": probas["exterieur"] - implied[2],
+        }
 
-        # Trouve le résultat le plus probable (hors nul)
-        if probas["domicile"] >= probas["exterieur"]:
-            meilleur       = "domicile"
-            proba_max      = probas["domicile"]
-            cote           = match["cote_home"]
-            label          = f"{match['home']} gagne"
-        else:
-            meilleur       = "exterieur"
-            proba_max      = probas["exterieur"]
-            cote           = match["cote_away"]
-            label          = f"{match['away']} gagne"
+        # Choisit l'issue avec le meilleur edge vs marché, pas juste la proba la plus haute
+        meilleur = max(edges, key=edges.get)
+        edge_max = edges[meilleur]
+
+        cote_par_issue = {
+            "domicile": match["cote_home"],
+            "nul": match["cote_nul"],
+            "exterieur": match["cote_away"],
+        }
+        label_par_issue = {
+            "domicile": f"{match['home']} gagne",
+            "nul": "Match nul",
+            "exterieur": f"{match['away']} gagne",
+        }
 
         resultats.append({
-            "match":     f"{match['home']} vs {match['away']}",
-            "prediction": label,
-            "proba":      proba_max,
-            "cote":       cote,
-            "probas":     probas
+            "match":      f"{match['home']} vs {match['away']}",
+            "prediction": label_par_issue[meilleur],
+            "proba":      probas[meilleur],
+            "edge":       round(edge_max, 3),
+            "cote":       cote_par_issue[meilleur],
+            "probas":     probas,
+            "a_edge":     edge_max >= EDGE_MIN,
         })
 
-    # Trie par confiance décroissante
-    resultats.sort(key=lambda x: x["proba"], reverse=True)
+    # Trie par edge décroissant (pas juste la proba brute — un match où le
+    # modèle est confiant mais où le marché l'est tout autant n'a pas de valeur)
+    resultats.sort(key=lambda x: x["edge"], reverse=True)
 
-    # Filtre selon les seuils
-    combo_safe   = [r for r in resultats if r["proba"] >= SEUIL_SAFE]
-    combo_risque = [r for r in resultats if r["proba"] >= SEUIL_RISQUE]
+    # Filtre : proba ET edge suffisant (sinon on sélectionne des favoris
+    # évidents sans aucune valeur ajoutée par rapport au marché)
+    combo_safe   = [r for r in resultats if r["proba"] >= SEUIL_SAFE and r["a_edge"]]
+    combo_risque = [r for r in resultats if r["proba"] >= SEUIL_RISQUE and r["a_edge"]]
 
     def calcule_combo(selection):
         if not selection:
